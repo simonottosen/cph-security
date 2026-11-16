@@ -20,7 +20,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip uninstall -y torch torchvision torchaudio && \
     pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
-        torch==2.9.1 torchvision==0.24.1
+        torch==2.15.0
 
 # Production WSGI server. Installed separately (not via the pipenv lockfile) so
 # --deploy stays valid without regenerating Pipfile.lock.

@@ -15,6 +15,8 @@ python-dotenv = "*"
 chronos-forecasting = "*"
 torch = "*"
 holidays = "*"
+requests = "*"
+timestral = {file = "https://github.com/mistralai/timestral/archive/a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff.zip"}
 
 [dev-packages]
 pytest = "*"

@@ -36,6 +36,11 @@ Usage examples
     # before the earliest origin so queue_lag_365d resolves, which is ~1.2M rows.
     python eval/backtest.py --backtest-days 45 --origin-every-hours 6 \
         --history-cache /tmp/waitport_history.parquet
+
+    # Score Timestral checkpoints alongside Chronos-2 (needs the timestral package):
+    python eval/backtest.py --backtest-days 45 --origin-every-hours 6 \
+        --history-cache /tmp/waitport_history.parquet \
+        --timestral mistralai/Timestral-28M mistralai/Timestral-209M
 """
 from __future__ import annotations
 
@@ -240,6 +245,42 @@ class XGBoostCalendarPredictor(Predictor):
         return out
 
 
+_SERVICE_INPUTS = {}  # the latest origin's model inputs, shared by every service arm
+
+
+def _service_inputs(mod, origin, contexts):
+    """The service's per-airport model inputs at ``origin``, built once per origin.
+
+    Every arm that runs through the service (Chronos-2 and each Timestral size)
+    needs identical inputs, and building them -- gap filling plus the lag and
+    holiday covariates -- costs more than some of the forecasts. At 15-minute
+    origins, rebuilding them per arm multiplied the run time by the arm count.
+
+    Returns ``(context_dfs, future_dfs, skipped_statuses)``.
+    """
+    if _SERVICE_INPUTS.get("origin") == origin:
+        return _SERVICE_INPUTS["inputs"]
+    # Rebuild a raw long frame <= origin so the service helpers can slice it.
+    frames = [
+        pd.DataFrame({"airport": ap, "timestamp": s.index, "queue": s.to_numpy()})
+        for ap, s in contexts.items() if s is not None and not s.empty
+    ]
+    contexts_dfs, futures_dfs, skipped = [], [], []
+    if frames:
+        df_raw = pd.concat(frames, ignore_index=True)
+        for ap in contexts:
+            # now=origin, without which the service's staleness gate rejects every
+            # historical context and this predictor silently forecasts nothing.
+            ctx, stats, cov = mod._prepare_airport_context(df_raw, ap, now=origin)
+            if ctx is None:
+                skipped.append(stats.get("status", "unknown"))
+                continue
+            contexts_dfs.append(ctx)
+            futures_dfs.append(mod._build_future_covariates(ctx, ap, cov))
+    _SERVICE_INPUTS.update(origin=origin, inputs=(contexts_dfs, futures_dfs, skipped))
+    return _SERVICE_INPUTS["inputs"]
+
+
 class Chronos2Predictor(Predictor):
     """Batched Chronos-2 forecaster (one predict_df with cross_learning=True).
 
@@ -264,37 +305,19 @@ class Chronos2Predictor(Predictor):
 
     def _ensure_pipeline(self):
         if self._pipeline is None:
-            self._pipeline = self._mod.get_chronos2_pipeline()
+            # Explicit, so FORECAST_MODEL in the environment cannot swap this arm's model.
+            self._pipeline = self._mod.get_forecast_pipeline("chronos2")
         return self._pipeline
 
     def prepare(self, origin, contexts):
         if not self.available:
             return
         mod = self._mod
-        # Rebuild a raw long frame <= origin so the service helpers can slice it.
-        frames = []
-        for ap, s in contexts.items():
-            if s is None or s.empty:
-                continue
-            frames.append(pd.DataFrame({"airport": ap, "timestamp": s.index, "queue": s.to_numpy()}))
-        if not frames:
-            self._forecasts = {}
-            return
-        df_raw = pd.concat(frames, ignore_index=True)
-
-        contexts_dfs, futures_dfs = [], []
-        for ap in contexts:
-            # now=origin, without which the service's staleness gate rejects every
-            # historical context and this predictor silently forecasts nothing.
-            ctx, stats, cov = mod._prepare_airport_context(df_raw, ap, now=origin)
-            if ctx is None:
-                self.context_skips[stats.get("status", "unknown")] = (
-                    self.context_skips.get(stats.get("status", "unknown"), 0) + 1
-                )
-                continue
+        contexts_dfs, futures_dfs, skipped = _service_inputs(mod, origin, contexts)
+        for status in skipped:
+            self.context_skips[status] = self.context_skips.get(status, 0) + 1
+        for ctx in contexts_dfs:
             self._note_lag_resolution(ctx)
-            contexts_dfs.append(ctx)
-            futures_dfs.append(mod._build_future_covariates(ctx, ap, cov))
         if not contexts_dfs:
             self._forecasts = {}
             return
@@ -384,6 +407,29 @@ class Chronos2Predictor(Predictor):
             if col is not None and col in near:
                 out[f"q{int(round(q * 100))}"] = near[col].to_numpy()
         return out
+
+
+class TimestralPredictor(Chronos2Predictor):
+    """One Timestral checkpoint through the same service code path as Chronos-2.
+
+    The service wraps Timestral in the predict_df contract, so context building,
+    covariates, reach and output parsing are shared with the Chronos arm; only the
+    pipeline differs. One arm per checkpoint, so sizes compare within a single run.
+    """
+
+    def __init__(self, model_id: str):
+        # Timestral has no cross-series mode; the flag is ignored by its pipeline.
+        super().__init__(cross_learning=False)
+        self.model_id = model_id
+        self.name = model_id.rsplit("/", 1)[-1].lower()  # e.g. "timestral-28m"
+        self.available = (
+            self._mod is not None and getattr(self._mod, "TimestralForecaster", None) is not None
+        )
+
+    def _ensure_pipeline(self):
+        if self._pipeline is None:
+            self._pipeline = self._mod.get_forecast_pipeline("timestral", self.model_id)
+        return self._pipeline
 
 
 _FORECAST_MODULE = ...  # sentinel: not yet attempted (None is a real "unavailable")
@@ -586,6 +632,8 @@ def _load_histories(args, load_start: pd.Timestamp, now: pd.Timestamp) -> dict:
 def run_backtest(args) -> dict:
     horizons = args.horizons
     max_h = max(horizons)
+    # Any arm that runs through the forecast service needs its grid and its history.
+    uses_service = not args.no_chronos or bool(args.timestral)
     # Place origins on the coarsest grid any model uses. Chronos buckets its
     # context to 15 minutes, so an origin at :05 leaves its context ending at :00
     # and its 8h forecast finishing 5 minutes before the 8h target -- which made
@@ -594,7 +642,7 @@ def run_backtest(args) -> dict:
     origin_grid = max(
         pd.Timedelta(features.RESAMPLE_FREQUENCY),
         pd.Timedelta(getattr(_load_forecast_module(), "RESAMPLE_FREQUENCY", "5min"))
-        if not args.no_chronos else pd.Timedelta(0),
+        if uses_service else pd.Timedelta(0),
     )
     now = pd.Timestamp.now(tz="UTC").floor(origin_grid)
 
@@ -605,7 +653,7 @@ def run_backtest(args) -> dict:
     # seasonal profile and the run measures a covariate that never resolved.
     baseline_days = args.backtest_days + args.train_days + 8
     chronos_days = baseline_days
-    mod = None if args.no_chronos else _load_forecast_module()
+    mod = _load_forecast_module() if uses_service else None
     if mod is not None:
         chronos_days = args.backtest_days + int(getattr(mod, "HISTORY_DAYS", 0)) + 1
     load_days = max(baseline_days, chronos_days)
@@ -617,8 +665,12 @@ def run_backtest(args) -> dict:
     # Origins over the backtest window, leaving room for the longest horizon.
     origin_end = now - pd.Timedelta(hours=max_h)
     origin_start = origin_end - pd.Timedelta(days=args.backtest_days)
-    origins = pd.date_range(origin_start, origin_end, freq=f"{args.origin_every_hours}h")
-    print(f"{len(origins)} origins every {args.origin_every_hours}h "
+    origin_every = pd.Timedelta(args.origin_every or f"{args.origin_every_hours}h")
+    if origin_every % origin_grid:
+        # Off-grid origins reintroduce the reach artifact described above.
+        raise SystemExit(f"--origin-every {origin_every} is not a multiple of the {origin_grid} grid")
+    origins = pd.date_range(origin_start, origin_end, freq=origin_every)
+    print(f"{len(origins)} origins every {origin_every} "
           f"from {origin_start} to {origin_end}")
 
     predictors = [LastValuePredictor(), SeasonalNaivePredictor()]
@@ -634,6 +686,12 @@ def run_backtest(args) -> dict:
             predictors.append(chronos)
         else:
             print("[chronos] package not installed; skipping Chronos-2 predictor.")
+    for model_id in args.timestral or []:
+        arm = TimestralPredictor(model_id)
+        if arm.available:
+            predictors.append(arm)
+        else:
+            print(f"[timestral] package not installed; skipping {model_id}.")
 
     acc = Accumulator()
     out_of_reach = {}
@@ -728,7 +786,7 @@ def run_backtest(args) -> dict:
         "config": {
             "airports": args.airports,
             "backtest_days": args.backtest_days,
-            "origin_every_hours": args.origin_every_hours,
+            "origin_every_hours": origin_every / pd.Timedelta(hours=1),
             "horizons_h": horizons,
             "train_days": args.train_days,
             "xgb_refit_hours": args.xgb_refit_hours,
@@ -774,6 +832,10 @@ def parse_args(argv=None):
     p.add_argument("--airports", nargs="+", default=DEFAULT_AIRPORTS)
     p.add_argument("--backtest-days", type=int, default=30)
     p.add_argument("--origin-every-hours", type=int, default=6)
+    p.add_argument("--origin-every", default=None, metavar="OFFSET",
+                   help="origin spacing as a pandas offset, e.g. 15min; overrides "
+                        "--origin-every-hours. The service refreshes on a 15-minute "
+                        "grid, so 6-hourly origins sample only a few times of day")
     p.add_argument("--horizons", nargs="+", type=float,
                    default=[1, 2, 4, 8],
                    help="forecast horizons in hours. Default stops at 8h, which is "
@@ -790,6 +852,9 @@ def parse_args(argv=None):
     p.add_argument("--no-chronos", action="store_true")
     p.add_argument("--chronos-no-cross-learning", action="store_true",
                    help="score Chronos-2 without cross_learning (incumbent behaviour)")
+    p.add_argument("--timestral", nargs="+", metavar="MODEL_ID", default=None,
+                   help="also score these Timestral checkpoints, one arm each "
+                        "(e.g. mistralai/Timestral-28M mistralai/Timestral-209M)")
     return p.parse_args(argv)
 
 

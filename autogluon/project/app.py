@@ -6,6 +6,9 @@ airports most). Forecasts are persisted to disk and reloaded on startup, so
 ``/forecast`` always serves the last-good result — across restarts and before
 the first fresh run of a freshly started worker completes.
 
+FORECAST_MODEL=timestral serves Mistral's Timestral through the same predict_df
+contract instead (see _TimestralPipeline); it has no cross-series mode.
+
 Module import is side-effect-free: the backtest harness imports the context
 helpers directly. Call :func:`_initialize` (from ``__main__`` or the gunicorn
 ``post_worker_init`` hook) to load persisted state and start the scheduler.
@@ -35,6 +38,13 @@ try:
 except Exception as exc:  # pragma: no cover - runtime dependency availability check
     BaseChronosPipeline = None
     _chronos_import_error = exc
+
+_timestral_import_error = None
+try:
+    from timestral import TimestralForecaster
+except Exception as exc:  # pragma: no cover - runtime dependency availability check
+    TimestralForecaster = None
+    _timestral_import_error = exc
 
 # Imported lazily so the module (and its context helpers) stay importable in
 # environments without apscheduler — e.g. the backtest harness and unit tests.
@@ -82,6 +92,17 @@ CHRONOS2_MODEL_ID = os.environ.get("CHRONOS2_MODEL_ID", "amazon/chronos-2")
 CHRONOS2_DEVICE_MAP = os.environ.get("CHRONOS2_DEVICE_MAP")
 if CHRONOS2_DEVICE_MAP is None:
     CHRONOS2_DEVICE_MAP = _detect_default_device_map()
+
+# Which foundation model serves forecasts. Timestral sits behind Chronos-2's
+# predict_df contract (see _TimestralPipeline), so switching is a config change;
+# whether to switch is decided by eval/backtest.py --timestral, not by benchmarks.
+FORECAST_MODELS = ("chronos2", "timestral")
+FORECAST_MODEL = os.environ.get("FORECAST_MODEL", "chronos2").strip().lower()
+if FORECAST_MODEL not in FORECAST_MODELS:
+    # Fail loudly: a typo falling back to some default would serve a model nobody chose.
+    raise ValueError(f"FORECAST_MODEL={FORECAST_MODEL!r}; expected one of {FORECAST_MODELS}")
+TIMESTRAL_MODEL_ID = os.environ.get("TIMESTRAL_MODEL_ID", "mistralai/Timestral-28M")
+TIMESTRAL_DEVICE = os.environ.get("TIMESTRAL_DEVICE", CHRONOS2_DEVICE_MAP)
 # 15 min rather than 5 min. The scrapers do not reliably deliver a sample every
 # 5 minutes, so a 5-minute grid was only 81% populated and the resulting gaps
 # fragmented the context; at 15 minutes raw coverage is 98.7%. 32 steps keeps the
@@ -113,6 +134,13 @@ MIN_FUTURE_HORIZON_MINUTES = int(os.environ.get("MIN_FUTURE_HORIZON_MINUTES", "3
 # information across related series. Task-dependent, hence backtest-gated
 # (eval/backtest.py can toggle it with --chronos-no-cross-learning).
 CROSS_LEARNING = os.environ.get("CROSS_LEARNING", "true").strip().lower() in ("1", "true", "yes", "on")
+
+# What the metrics report as served. Timestral has no cross-series mode, so
+# reporting CROSS_LEARNING for it would claim behaviour that never happened.
+if FORECAST_MODEL == "timestral":
+    FORECAST_MODEL_ID, FORECAST_DEVICE, FORECAST_CROSS_LEARNING = TIMESTRAL_MODEL_ID, TIMESTRAL_DEVICE, False
+else:
+    FORECAST_MODEL_ID, FORECAST_DEVICE, FORECAST_CROSS_LEARNING = CHRONOS2_MODEL_ID, CHRONOS2_DEVICE_MAP, CROSS_LEARNING
 
 # Refresh cadence (hours). Shorter than the old 4 h so forecasts stay fresh;
 # combined with on-disk persistence this removes stale/empty windows.
@@ -218,7 +246,22 @@ EXOG_COLUMNS = [c for source in EXOG_SOURCES for c in source.columns]
 # recorded, so "absent" is always visible rather than inferred from a shape.
 COVARIATE_COLUMNS = BASE_COVARIATE_COLUMNS + EXOG_COLUMNS
 
-_chronos2_pipeline = None
+# Loaded pipelines keyed by (model, model_id): the backtest scores several models
+# in one process, so a single global would hand every arm the first one loaded.
+_pipelines = {}
+
+
+def _future_frame(df, id_column, timestamp_column, prediction_length):
+    """The ``prediction_length`` grid steps after each item's last context row."""
+    out_rows = []
+    offset = pd.tseries.frequencies.to_offset(RESAMPLE_FREQUENCY)
+    for item_id, grp in df.groupby(id_column):
+        last_ts = pd.to_datetime(grp[timestamp_column]).max()
+        future_ts = pd.date_range(last_ts + offset, periods=prediction_length, freq=offset)
+        out_rows.append(pd.DataFrame({id_column: item_id, timestamp_column: future_ts}))
+    if not out_rows:
+        return pd.DataFrame(columns=[id_column, timestamp_column])
+    return pd.concat(out_rows, ignore_index=True)
 
 
 class _NaiveFallbackPipeline:
@@ -246,14 +289,7 @@ class _NaiveFallbackPipeline:
         if future_df is not None and len(future_df) > 0:
             base = future_df[[id_column, timestamp_column]].copy()
         else:
-            out_rows = []
-            offset = pd.tseries.frequencies.to_offset(RESAMPLE_FREQUENCY)
-            for item_id, grp in df.groupby(id_column):
-                grp = grp.sort_values(timestamp_column)
-                last_ts = pd.to_datetime(grp[timestamp_column].iloc[-1])
-                future_ts = pd.date_range(last_ts + offset, periods=prediction_length, freq=offset)
-                out_rows.append(pd.DataFrame({id_column: item_id, timestamp_column: future_ts}))
-            base = pd.concat(out_rows, ignore_index=True) if out_rows else pd.DataFrame(columns=[id_column, timestamp_column])
+            base = _future_frame(df, id_column, timestamp_column, prediction_length)
 
         out = base.copy()
         last_values = (
@@ -265,6 +301,98 @@ class _NaiveFallbackPipeline:
         out["predictions"] = out[id_column].map(last_values).astype(float)
         for q in quantile_levels:
             out[str(q)] = out["predictions"]
+        return out
+
+
+class _TimestralPipeline:
+    """Timestral behind the Chronos-2 ``predict_df`` contract.
+
+    The service and eval/backtest.py speak long-format frames; Timestral takes
+    ``(series, variates, time)`` arrays. Converting at this boundary keeps the model
+    choice a config switch instead of a second forecasting code path.
+
+    Covariate roles follow the rule the frame builders already rely on for
+    Chronos-2: a column in both frames is known-future, one only in ``df`` is
+    past-only. Items of different lengths are left-padded with NaN, which Timestral
+    masks as missing. ``cross_learning`` is accepted and ignored: Timestral
+    forecasts each airport as its own batch row, with nothing shared between rows.
+    """
+
+    def __init__(self, forecaster):
+        self.forecaster = forecaster
+
+    def _level_indices(self, quantile_levels):
+        model_levels = self.forecaster.quantile_levels
+        indices = {}
+        for q in quantile_levels:
+            idx = next((i for i, m in enumerate(model_levels) if abs(m - q) < 1e-9), None)
+            if idx is None:
+                # Not interpolated: a published quantile the model never emitted
+                # would be a number nobody can evaluate against its own forecast.
+                raise ValueError(f"Timestral does not emit quantile {q}; its levels are {model_levels}")
+            indices[q] = idx
+        return indices
+
+    def predict_df(
+        self,
+        df,
+        future_df=None,
+        prediction_length=96,
+        quantile_levels=None,
+        id_column="item_id",
+        timestamp_column="timestamp",
+        target="queue",
+        **_,
+    ):
+        if quantile_levels is None:
+            quantile_levels = [0.1, 0.5, 0.9]
+        level_indices = self._level_indices(quantile_levels)
+        if future_df is None or len(future_df) == 0:
+            future_df = _future_frame(df, id_column, timestamp_column, prediction_length)
+
+        covariates = [c for c in df.columns if c not in (id_column, timestamp_column, target)]
+        known_cols = [c for c in covariates if c in future_df.columns]
+        past_cols = [c for c in covariates if c not in future_df.columns]
+
+        contexts = {k: g.sort_values(timestamp_column) for k, g in df.groupby(id_column, sort=False)}
+        futures = {k: g.sort_values(timestamp_column) for k, g in future_df.groupby(id_column, sort=False)}
+        items = list(contexts)
+        h = prediction_length
+        t = max(len(g) for g in contexts.values())
+
+        target_arr = np.full((len(items), 1, t), np.nan)
+        past_arr = np.full((len(items), len(past_cols), t), np.nan) if past_cols else None
+        known_arr = np.full((len(items), len(known_cols), t + h), np.nan) if known_cols else None
+        bases = []
+        for i, item in enumerate(items):
+            ctx, fut = contexts[item], futures.get(item)
+            if fut is None or len(fut) != h:
+                raise ValueError(
+                    f"future_df must hold exactly {h} rows for {item!r}, "
+                    f"got {0 if fut is None else len(fut)}"
+                )
+            start = t - len(ctx)
+            target_arr[i, 0, start:] = ctx[target].to_numpy(dtype=float)
+            if past_arr is not None:
+                past_arr[i, :, start:] = ctx[past_cols].to_numpy(dtype=float).T
+            if known_arr is not None:
+                known_arr[i, :, start:t] = ctx[known_cols].to_numpy(dtype=float).T
+                known_arr[i, :, t:] = fut[known_cols].to_numpy(dtype=float).T
+            bases.append(fut[[id_column, timestamp_column]])
+
+        forecast = self.forecaster.forecast(
+            target_arr,
+            prediction_length=h,
+            past_covariates=past_arr,
+            known_covariates=known_arr,
+        )
+        # (B, 1, H, Q) -> (B, H, Q); flattened item-major to match the concatenated bases.
+        quantiles = forecast.quantiles[:, 0].cpu().numpy()
+        out = pd.concat(bases, ignore_index=True)
+        # The median, as Chronos-2's "predictions" column is.
+        out["predictions"] = forecast.median[:, 0].cpu().numpy().reshape(-1)
+        for q, idx in level_indices.items():
+            out[str(q)] = quantiles[..., idx].reshape(-1)
         return out
 
 
@@ -574,33 +702,43 @@ def _add_history_queue_covariates(df, cov_tables, timestamp_col="timestamp"):
     return out
 
 
-def get_chronos2_pipeline():
-    """Load Chronos-2 lazily and keep it in memory across retraining cycles."""
-    global _chronos2_pipeline
+def get_forecast_pipeline(model=None, model_id=None):
+    """Load a forecaster lazily and keep it in memory across retraining cycles.
 
-    if _chronos2_pipeline is not None:
-        return _chronos2_pipeline
+    Defaults to the configured FORECAST_MODEL. The backtest passes both arguments
+    to score several models side by side through this same loader.
+    """
+    model = model or FORECAST_MODEL
+    if model not in FORECAST_MODELS:
+        raise ValueError(f"model={model!r}; expected one of {FORECAST_MODELS}")
+    if model_id is None:
+        model_id = TIMESTRAL_MODEL_ID if model == "timestral" else CHRONOS2_MODEL_ID
+    key = (model, model_id)
+    if key in _pipelines:
+        return _pipelines[key]
 
-    if BaseChronosPipeline is None:
+    if model == "timestral":
+        available, import_error, device = TimestralForecaster is not None, _timestral_import_error, TIMESTRAL_DEVICE
+    else:
+        available, import_error, device = BaseChronosPipeline is not None, _chronos_import_error, CHRONOS2_DEVICE_MAP
+    if not available:
         logger.warning(
-            "Chronos import failed; using naive fallback pipeline. error=%s",
-            _chronos_import_error,
+            "%s import failed; using naive fallback pipeline. error=%s", model, import_error,
         )
-        _chronos2_pipeline = _NaiveFallbackPipeline()
-        return _chronos2_pipeline
+        _pipelines[key] = _NaiveFallbackPipeline()
+        return _pipelines[key]
 
     start = time.time()
-    _chronos2_pipeline = BaseChronosPipeline.from_pretrained(
-        CHRONOS2_MODEL_ID,
-        device_map=CHRONOS2_DEVICE_MAP,
-    )
+    if model == "timestral":
+        pipeline = _TimestralPipeline(TimestralForecaster.from_pretrained(model_id, device=device))
+    else:
+        pipeline = BaseChronosPipeline.from_pretrained(model_id, device_map=device)
     logger.info(
-        "Loaded Chronos-2 pipeline model=%s device_map=%s in %.2fs",
-        CHRONOS2_MODEL_ID,
-        CHRONOS2_DEVICE_MAP,
-        time.time() - start,
+        "Loaded %s pipeline model=%s device=%s in %.2fs",
+        model, model_id, device, time.time() - start,
     )
-    return _chronos2_pipeline
+    _pipelines[key] = pipeline
+    return pipeline
 
 
 def _single_line_message(code, message):
@@ -924,9 +1062,9 @@ def _format_predictions(pred_df):
 def _prep_only_metrics(stats):
     """Metrics record for an airport that never reached the model (prep failed)."""
     record = {
-        "model": CHRONOS2_MODEL_ID,
-        "device_map": CHRONOS2_DEVICE_MAP,
-        "cross_learning": CROSS_LEARNING,
+        "model": FORECAST_MODEL_ID,
+        "device_map": FORECAST_DEVICE,
+        "cross_learning": FORECAST_CROSS_LEARNING,
         "prediction_length": PREDICTION_LENGTH,
         "total_time_seconds": 0.0,
         "last_trained": datetime.datetime.now().isoformat(),
@@ -1020,7 +1158,7 @@ def _run_forecast(df_raw):
     context_df, future_df, dropped_covariates = _align_covariate_columns(context_df, future_df)
     used_covariates = [c for c in COVARIATE_COLUMNS if c not in dropped_covariates]
 
-    pipeline = get_chronos2_pipeline()
+    pipeline = get_forecast_pipeline()
     start = time.time()
     pred_df = pipeline.predict_df(
         context_df,
@@ -1050,9 +1188,9 @@ def _run_forecast(df_raw):
 
         forecasts[code] = _format_predictions(group)
         record = {
-            "model": CHRONOS2_MODEL_ID,
-            "device_map": CHRONOS2_DEVICE_MAP,
-            "cross_learning": CROSS_LEARNING,
+            "model": FORECAST_MODEL_ID,
+            "device_map": FORECAST_DEVICE,
+            "cross_learning": FORECAST_CROSS_LEARNING,
             "batched_items": n_items,
             "history_rows": int(ctx_lengths.get(code, len(ctx))),
             "future_rows": int(fut_lengths.get(code, 0)),
@@ -1257,8 +1395,10 @@ def get_metrics():
 def health():
     freshness = _forecast_freshness()
     payload = {
+        "model": FORECAST_MODEL_ID,
         "chronos_available": BaseChronosPipeline is not None,
-        "cross_learning": CROSS_LEARNING,
+        "timestral_available": TimestralForecaster is not None,
+        "cross_learning": FORECAST_CROSS_LEARNING,
         "prediction_length": PREDICTION_LENGTH,
         "resample_frequency": RESAMPLE_FREQUENCY,
         "quantile_levels": QUANTILE_LEVELS,

@@ -13,12 +13,35 @@ import gzip
 import io
 import http.client
 
+import sys
 from typing import Optional
-from prometheus_client import Counter, Histogram, Gauge
+from prometheus_client import Counter, Histogram, Gauge, values
 
 # ---------------------------------------------------------------------------
 #                    Prometheus metrics
 # ---------------------------------------------------------------------------
+# Every pull is its own short-lived process (one Ofelia job per airport), and
+# prometheus_client's multiprocess mode keys its on-disk files by PID. Nothing
+# ever deletes them, so the directory grew by a few files per run -- ~350k
+# files after five weeks -- and every scrape re-reads all of them. A scrape
+# took 9s, past the gateway's 6s read timeout, so /api/v1/metrics answered 504.
+#
+# Keying the files by entry point (cph-fetch, dus-fetch, ...) instead of PID
+# bounds the file count at a handful. A later run of the same job reopens its
+# file and continues the counters, which is what a counter across restarts
+# should do. Jobs for different airports never share a file, and one airport's
+# runs never overlap (5-minute schedule, seconds per run).
+#
+# Must run before the first metric is created; it only applies when the
+# multiprocess directory is configured, as it is in the container.
+def _metrics_process_id() -> str:
+    return os.path.basename(sys.argv[0]) or "fetchtime"
+
+
+if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+    values.ValueClass = values.MultiProcessValue(_metrics_process_id)
+
+
 _PULL_TOTAL = Counter(
     "airport_pull_total",
     "Total number of airport data pulls",
